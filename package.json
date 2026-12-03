@@ -1,6 +1,6 @@
 {
   "name": "@metodex/vaultwarden-mcp",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "description": "Security-first MCP server for Bitwarden/Vaultwarden: allowlisted secrets, use-without-reveal, human approval, audit. Works with any MCP client over stdio or HTTP.",
   "type": "module",
   "license": "MIT",
