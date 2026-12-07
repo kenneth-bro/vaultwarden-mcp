@@ -7,6 +7,17 @@ import { approvalMode } from "./policy.js";
 
 const execFileP = promisify(execFile);
 
+/** Run ssh-add with optional stdin; output is returned, the key never touches disk or argv. */
+export function runSshAdd(args, input) {
+  return new Promise((resolve, reject) => {
+    const child = execFile("ssh-add", args, { timeout: 15000 }, (error, stdout, stderr) => {
+      if (error) reject(new VaultError("ssh_agent_error", `ssh-add failed: ${String(stderr || error.message).trim().slice(0, 200)}`));
+      else resolve(`${stdout}${stderr}`.trim());
+    });
+    if (input !== undefined) child.stdin.end(input);
+  });
+}
+
 /** Generate an SSH key pair with ssh-keygen in a private temp dir; returns the pieces, never writes elsewhere. */
 export async function generateSshKey({ type = "ed25519", comment = "", bits = 4096 } = {}) {
   const dir = await mkdtemp(join(tmpdir(), "vw-ssh-"));
@@ -25,7 +36,7 @@ export async function generateSshKey({ type = "ed25519", comment = "", bits = 40
 }
 import { ITEM_ID_PATTERN, requireApproval, VaultError } from "./vault.js";
 
-const OPS = new Set(["create", "edit", "delete", "restore", "folder", "send"]);
+const OPS = new Set(["create", "edit", "delete", "restore", "folder", "send", "ssh"]);
 const LOGIN_FIELDS = ["username", "password", "totp", "uris"];
 
 function parseJson(output, message) {
@@ -43,7 +54,7 @@ function parseJson(output, message) {
 export function getWriteRule(policy, op, id) {
   const rule = policy?.write?.[op];
   if (!OPS.has(op) || !rule || typeof rule !== "object" || Array.isArray(rule)) return undefined;
-  if (op === "create" || op === "folder" || op === "send") return rule;
+  if (op === "create" || op === "folder" || op === "send" || op === "ssh") return rule;
   const items = rule.items;
   if (items === "*" || (Array.isArray(items) && items.includes("*"))) return rule;
   return Array.isArray(items) && items.includes(id) ? rule : undefined;
@@ -178,6 +189,28 @@ export function createWriteService(runCommand, { loadPolicy = async () => ({}), 
   }
 
   return {
+    async sshAdd(id, { lifetimeSeconds = 3600, approve } = {}) {
+      const mode = await authorize("ssh", undefined, "ssh_add_key");
+      if (!ITEM_ID_PATTERN.test(id)) throw new VaultError("invalid_request", "Invalid item id.");
+      await requireUnlockedAndSync();
+      const item = await fetchItem(id);
+      if (item.type !== 5 || !item.sshKey?.privateKey) throw new VaultError("invalid_request", "This item is not an SSH key.");
+      const life = Math.min(Math.max(Math.floor(lifetimeSeconds), 60), 86400);
+      return guarded("ssh_add_key", id, mode === "never" ? "never" : "always", approve, { itemName: item.name, changes: [`load into ssh-agent for ${life}s`] }, async () => {
+        const key = item.sshKey.privateKey.endsWith("\n") ? item.sshKey.privateKey : `${item.sshKey.privateKey}\n`;
+        await runSshAdd(["-t", String(life), "-"], key);
+        return { id, name: item.name, fingerprint: item.sshKey.keyFingerprint, loadedForSeconds: life };
+      });
+    },
+
+    async sshList() {
+      try {
+        return { keys: (await runSshAdd(["-l"])).split("\n").filter(Boolean) };
+      } catch (error) {
+        return { keys: [], note: error.message };
+      }
+    },
+
     async passwordHistory(id, { reveal = false, approve } = {}) {
       if (!ITEM_ID_PATTERN.test(id)) throw new VaultError("invalid_request", "Invalid item id.");
       await requireUnlockedAndSync();

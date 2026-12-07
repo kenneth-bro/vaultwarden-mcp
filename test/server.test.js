@@ -88,6 +88,8 @@ test("stdio MCP exposes status, metadata, and allowlisted secret tools", async (
     "send_create",
     "send_delete",
     "send_list",
+    "ssh_add_key",
+    "ssh_list_loaded",
     "sync_vault",
     "use_secret",
     "vault_status",

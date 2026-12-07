@@ -225,6 +225,12 @@ function registerWriteTools(server, writer, approverFactory) {
   }, run((a, ctx) => writer.sendCreate(a, ctx)));
   server.registerTool("send_list", { title: "List Sends", description: "List Sends with their links and access counts.", inputSchema: {} }, plain(() => writer.sendList()));
   server.registerTool("send_delete", { title: "Delete a Send", description: "Delete a Send. Always needs approval; needs policy write.send.", inputSchema: { id: ID } }, run(({ id }, ctx) => writer.sendDelete(id, ctx)));
+  server.registerTool("ssh_add_key", {
+    title: "Load an SSH key into ssh-agent",
+    description: "Load the private key of a vault SSH-key item into the local ssh-agent for a limited time (60s-24h). The key goes straight from the vault to the agent and is never returned to you or written to disk. Always needs human approval; needs policy write.ssh.",
+    inputSchema: { id: ID, lifetimeSeconds: z.number().int().min(60).max(86400).default(3600) },
+  }, run(({ id, lifetimeSeconds }, ctx) => writer.sshAdd(id, { lifetimeSeconds, ...ctx })));
+  server.registerTool("ssh_list_loaded", { title: "List keys in ssh-agent", description: "Fingerprints of keys currently loaded in the local ssh-agent.", inputSchema: {} }, plain(() => writer.sshList()));
   server.registerTool("create_item", {
     title: "Create a vault item",
     description: "Create a login, secure note, card, identity or SSH key. Allowed only if the server policy has write.create. Returns id and name, never the values.",
