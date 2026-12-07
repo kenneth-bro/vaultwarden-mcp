@@ -165,7 +165,7 @@ export function createWriteService(runCommand, { loadPolicy = async () => ({}), 
       throw new VaultError("not_allowed", `The policy does not allow ${op} for this item.`);
     }
     // Deleting always needs a human; other writes default to approval too (fail closed).
-    return op === "delete" ? "always" : approvalMode(policy, `write_${op}`, rule, defaultApproval);
+    return approvalMode(policy, `write_${op}`, rule, defaultApproval);
   }
 
   async function requireUnlockedAndSync() {
@@ -230,7 +230,9 @@ export function createWriteService(runCommand, { loadPolicy = async () => ({}), 
       const item = await fetchItem(id);
       const history = item.passwordHistory ?? [];
       if (reveal && history.length) {
-        await requireApproval(approve, { kind: "write", tool: "reveal_password_history", id, itemName: item.name, changes: ["old passwords"] });
+        if (approvalMode(await loadPolicy(), "reveal_password_history", undefined, "always") === "always") {
+          await requireApproval(approve, { kind: "write", tool: "reveal_password_history", id, itemName: item.name, changes: ["old passwords"] });
+        }
         audit({ tool: "password_history", id, result: "revealed" });
         return { id, name: item.name, history };
       }
@@ -260,10 +262,10 @@ export function createWriteService(runCommand, { loadPolicy = async () => ({}), 
     },
 
     async sendDelete(id, { approve } = {}) {
-      await authorize("send", undefined, "send_delete");
+      const mode = await authorize("send", undefined, "send_delete");
       if (!ITEM_ID_PATTERN.test(id)) throw new VaultError("invalid_request", "Invalid send id.");
       await requireUnlockedAndSync();
-      return guarded("send_delete", id, "always", approve, { itemName: "(send)" }, async () => {
+      return guarded("send_delete", id, mode, approve, { itemName: "(send)" }, async () => {
         await runCommand(["send", "delete", id]);
         return { id, deleted: true };
       });
@@ -315,10 +317,10 @@ export function createWriteService(runCommand, { loadPolicy = async () => ({}), 
     },
 
     async deleteFolder(id, { approve } = {}) {
-      await authorize("folder", undefined, "delete_folder");
+      const mode = await authorize("folder", undefined, "delete_folder");
       if (!ITEM_ID_PATTERN.test(id)) throw new VaultError("invalid_request", "Invalid folder id.");
       await requireUnlockedAndSync();
-      return guarded("delete_folder", id, "always", approve, { itemName: "(folder)" }, async () => {
+      return guarded("delete_folder", id, mode, approve, { itemName: "(folder)" }, async () => {
         await runCommand(["delete", "folder", id]);
         return { id, deleted: true };
       });

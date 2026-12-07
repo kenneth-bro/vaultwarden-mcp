@@ -68,11 +68,13 @@ test("edit merges the patch and reports field names only", async () => {
   assert.ok(!JSON.stringify(audits).includes("newpass"));
 });
 
-test("delete always needs approval even when the policy says never", async () => {
+test("delete follows the policy approval setting", async () => {
   const { svc, calls } = harness({ write: { delete: { items: [ID], approval: "never" } } });
-  await assert.rejects(svc.deleteItem(ID, {}), (e) => e instanceof VaultError && e.code === "approval_unavailable");
-  assert.equal(calls.some((c) => c.args[0] === "delete"), false);
-  assert.deepEqual(await svc.deleteItem(ID, { approve: yes }), { id: ID, name: "Site", trashed: true });
+  assert.deepEqual(await svc.deleteItem(ID, {}), { id: ID, name: "Site", trashed: true });
+  assert.equal(calls.some((c) => c.args[0] === "delete"), true);
+  const strict = harness({ write: { delete: { items: [ID], approval: "always" } } });
+  await assert.rejects(strict.svc.deleteItem(ID, {}), (e) => e instanceof VaultError && e.code === "approval_unavailable");
+  assert.equal(strict.calls.some((c) => c.args[0] === "delete"), false);
 });
 
 test("login fields are rejected on a secure note", async () => {
