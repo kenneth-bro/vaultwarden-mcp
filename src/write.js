@@ -88,6 +88,19 @@ function applySection(item, patch, changes) {
     changes.push(...Object.keys(patch.identity).map((k) => `identity.${k}`));
   }
   if (patch.fields) mergeFields(item, patch.fields, changes);
+  for (const name of patch.removeFields ?? []) {
+    const before = (item.fields ?? []).length;
+    item.fields = (item.fields ?? []).filter((x) => x.name !== name);
+    if (item.fields.length === before) throw new VaultError("invalid_request", `Custom field "${name}" not found.`);
+    changes.push(`-field:${name}`);
+  }
+  for (const { from, to } of patch.renameFields ?? []) {
+    const f = (item.fields ?? []).find((x) => x.name === from);
+    if (!f) throw new VaultError("invalid_request", `Custom field "${from}" not found.`);
+    if ((item.fields ?? []).some((x) => x.name === to)) throw new VaultError("invalid_request", `Custom field "${to}" already exists.`);
+    f.name = to;
+    changes.push(`field:${from}->${to}`);
+  }
   if (patch.favorite !== undefined) { item.favorite = patch.favorite; changes.push("favorite"); }
 }
 

@@ -254,6 +254,8 @@ function registerWriteTools(server, writer, approverFactory) {
     description: "Change fields of an existing item; omitted fields stay as they are. Allowed only for items listed in policy write.edit. Returns the names of changed fields, never values.",
     inputSchema: {
       id: ID,
+      removeFields: z.array(z.string().min(1).max(200)).max(30).optional().describe("Names of custom fields to delete."),
+      renameFields: z.array(z.object({ from: z.string().min(1).max(200), to: z.string().min(1).max(200) })).max(30).optional(),
       card: CARD, identity: IDENTITY, fields: FIELDS, favorite: z.boolean().optional(), generatePassword: GEN,
       name: z.string().min(1).max(1000).optional(),
       username: z.string().max(1000).optional(),
