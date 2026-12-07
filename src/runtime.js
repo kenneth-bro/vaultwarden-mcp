@@ -4,6 +4,7 @@ import { createPolicyLoader } from "./policy.js";
 import { createUseCounter } from "./use-counter.js";
 import { createSecretUser } from "./use-secret.js";
 import { createCliRunner, createVaultService } from "./vault.js";
+import { createWriteService } from "./write.js";
 
 /**
  * Everything one vault identity needs: a CLI runner bound to its session/appdata,
@@ -34,5 +35,6 @@ export function createRuntime(config, {
     counter: createUseCounter({ file: stateFile }),
     ...(fetchImpl ? { fetchImpl } : {}),
   });
-  return { vault, secretUser, audit };
+  const writer = createWriteService(runCommand, { loadPolicy, audit });
+  return { vault, secretUser, writer, audit };
 }

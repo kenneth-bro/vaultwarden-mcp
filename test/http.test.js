@@ -75,7 +75,7 @@ test("HTTP transport with token auth serves the vault tools", async (t) => {
 
   const tools = await c.rpc("tools/list");
   assert.deepEqual(tools.message.result.tools.map((tool) => tool.name).sort(), [
-    "get_secret", "list_item_metadata", "use_secret", "vault_status",
+    "create_item", "delete_item", "edit_item", "get_secret", "list_item_metadata", "restore_item", "use_secret", "vault_status",
   ]);
   const secret = await c.rpc("tools/call", { name: "get_secret", arguments: { id: allowedId, field: "password" } });
   assert.equal(JSON.parse(secret.message.result.content[0].text).value, "mock-password");

@@ -55,6 +55,7 @@ export function runCli(args, {
   timeoutMs = DEFAULT_TIMEOUT_MS,
   maxOutputBytes = DEFAULT_MAX_OUTPUT_BYTES,
   env = process.env,
+  input,
 } = {}) {
   return new Promise((resolve, reject) => {
     let child;
@@ -73,12 +74,18 @@ export function runCli(args, {
           env,
           shell: false,
           windowsHide: true,
-          stdio: ["ignore", "pipe", "ignore"],
+          stdio: [input === undefined ? "ignore" : "pipe", "pipe", "ignore"],
         },
       );
     } catch {
       reject(new VaultError("cli_unavailable", "Bitwarden CLI could not be started."));
       return;
+    }
+
+    if (input !== undefined) {
+      // Secret-bearing payloads go through stdin, never argv (argv is visible to other processes).
+      child.stdin.on("error", () => {});
+      child.stdin.end(input);
     }
 
     const chunks = [];
@@ -143,7 +150,7 @@ export function createCliRunner({ executable, sessionFile, appDataDir, baseEnv =
   } catch {
     // Reported by runCli.
   }
-  return async (args) => {
+  return async (args, { input } = {}) => {
     const env = { ...baseEnv };
     if (appDataDir) env.BITWARDENCLI_APPDATA_DIR = appDataDir;
     if (sessionFile) {
@@ -158,7 +165,7 @@ export function createCliRunner({ executable, sessionFile, appDataDir, baseEnv =
       if (session) env.BW_SESSION = session;
       else delete env.BW_SESSION;
     }
-    return runCli(args, { executable: executable || baseEnv.BW_CLI_PATH || "bw", env });
+    return runCli(args, { executable: executable || baseEnv.BW_CLI_PATH || "bw", env, input });
   };
 }
 

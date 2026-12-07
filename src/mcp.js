@@ -18,6 +18,11 @@ function json(value) {
 }
 
 function describeRequest(request) {
+  if (request.kind === "write") {
+    const wl = [`Action: ${request.tool}`, `Item: ${request.itemName || "(new item)"}${request.id ? ` (${request.id})` : ""}`];
+    if (request.changes?.length) wl.push(`Fields: ${request.changes.join(", ")}`);
+    return wl.join("\n");
+  }
   const lines = [`Tool: ${request.tool}`, `Item: ${request.itemName || "(unnamed)"} (${request.id})`, `Field: ${request.field}`];
   if (request.url) lines.push(`Request: ${request.method} ${request.url}`);
   return lines.join("\n");
@@ -34,14 +39,22 @@ export function createElicitationApprover(server, extra) {
     let result;
     try {
       result = await server.server.elicitInput({
-        message: [
-          "An AI agent wants to use a vault secret.",
-          "",
-          describeRequest(request),
-          "",
-          "The secret value is never shown to the agent.",
-          "To allow it, choose \"Approve once\" and press Accept.",
-        ].join("\n"),
+        message: (request.kind === "write"
+          ? [
+            "An AI agent wants to CHANGE your vault.",
+            "",
+            describeRequest(request),
+            "",
+            "Values are not shown here. To allow it, choose \"Approve once\" and press Accept.",
+          ]
+          : [
+            "An AI agent wants to use a vault secret.",
+            "",
+            describeRequest(request),
+            "",
+            "The secret value is never shown to the agent.",
+            "To allow it, choose \"Approve once\" and press Accept.",
+          ]).join("\n"),
         requestedSchema: {
           type: "object",
           properties: {
@@ -70,7 +83,7 @@ export function createElicitationApprover(server, extra) {
  * Build an MCP server exposing the vault tools.
  * runtime: { vault, secretUser } — already bound to one user's policy, session and audit sink.
  */
-export function createMcpServer({ vault, secretUser }, { approverFactory = createElicitationApprover } = {}) {
+export function createMcpServer({ vault, secretUser, writer }, { approverFactory = createElicitationApprover } = {}) {
   const server = new McpServer({ name: SERVER_NAME, version: VERSION });
 
   server.registerTool(
@@ -153,5 +166,62 @@ export function createMcpServer({ vault, secretUser }, { approverFactory = creat
     },
   );
 
+  if (writer) registerWriteTools(server, writer, approverFactory);
+
   return server;
+}
+
+const ID = z.string().describe("Vault item id (UUID) from list_item_metadata.");
+const URIS = z.array(z.string().max(2000)).max(20).optional();
+
+function registerWriteTools(server, writer, approverFactory) {
+  const run = (fn) => async (args, extra) => {
+    try {
+      return json(await fn(args, { approve: approverFactory(server, extra) }));
+    } catch (error) {
+      return toolError(error);
+    }
+  };
+
+  server.registerTool("create_item", {
+    title: "Create a vault item",
+    description: "Create a login or secure note. Allowed only if the server policy has write.create. Returns id and name, never the values.",
+    inputSchema: {
+      type: z.enum(["login", "secureNote"]).default("login"),
+      name: z.string().min(1).max(1000),
+      username: z.string().max(1000).optional(),
+      password: z.string().max(10000).optional(),
+      totp: z.string().max(1000).optional(),
+      uris: URIS,
+      notes: z.string().max(10000).optional(),
+      folderId: z.string().nullable().optional(),
+    },
+  }, run((args, ctx) => writer.createItem(args, ctx)));
+
+  server.registerTool("edit_item", {
+    title: "Edit a vault item",
+    description: "Change fields of an existing item; omitted fields stay as they are. Allowed only for items listed in policy write.edit. Returns the names of changed fields, never values.",
+    inputSchema: {
+      id: ID,
+      name: z.string().min(1).max(1000).optional(),
+      username: z.string().max(1000).optional(),
+      password: z.string().max(10000).optional(),
+      totp: z.string().max(1000).optional(),
+      uris: URIS,
+      notes: z.string().max(10000).optional(),
+      folderId: z.string().nullable().optional(),
+    },
+  }, run(({ id, ...patch }, ctx) => writer.editItem(id, patch, ctx)));
+
+  server.registerTool("delete_item", {
+    title: "Move a vault item to trash",
+    description: "Soft-delete (trash) an item. Always requires human approval. Allowed only for items listed in policy write.delete.",
+    inputSchema: { id: ID },
+  }, run(({ id }, ctx) => writer.deleteItem(id, ctx)));
+
+  server.registerTool("restore_item", {
+    title: "Restore a trashed vault item",
+    description: "Restore an item from trash. Allowed only for items listed in policy write.restore.",
+    inputSchema: { id: ID },
+  }, run(({ id }, ctx) => writer.restoreItem(id, ctx)));
 }

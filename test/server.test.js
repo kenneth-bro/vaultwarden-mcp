@@ -72,8 +72,12 @@ test("stdio MCP exposes status, metadata, and allowlisted secret tools", async (
 
   const tools = await request(2, "tools/list");
   assert.deepEqual(tools.tools.map((tool) => tool.name).sort(), [
+    "create_item",
+    "delete_item",
+    "edit_item",
     "get_secret",
     "list_item_metadata",
+    "restore_item",
     "use_secret",
     "vault_status",
   ]);
