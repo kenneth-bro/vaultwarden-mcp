@@ -1,7 +1,7 @@
 import { approvalMode } from "./policy.js";
 import { ITEM_ID_PATTERN, requireApproval, VaultError } from "./vault.js";
 
-const OPS = new Set(["create", "edit", "delete", "restore"]);
+const OPS = new Set(["create", "edit", "delete", "restore", "folder"]);
 const LOGIN_FIELDS = ["username", "password", "totp", "uris"];
 
 function parseJson(output, message) {
@@ -19,10 +19,56 @@ function parseJson(output, message) {
 export function getWriteRule(policy, op, id) {
   const rule = policy?.write?.[op];
   if (!OPS.has(op) || !rule || typeof rule !== "object" || Array.isArray(rule)) return undefined;
-  if (op === "create") return rule;
+  if (op === "create" || op === "folder") return rule;
   const items = rule.items;
   if (items === "*" || (Array.isArray(items) && items.includes("*"))) return rule;
   return Array.isArray(items) && items.includes(id) ? rule : undefined;
+}
+
+
+const CARD_KEYS = ["cardholderName", "brand", "number", "expMonth", "expYear", "code"];
+const IDENTITY_KEYS = ["title", "firstName", "middleName", "lastName", "email", "phone", "company", "address1", "city", "state", "postalCode", "country"];
+const FIELD_TYPES = { text: 0, hidden: 1, boolean: 2 };
+const SECRET_KEYS = new Set(["password", "totp", "number", "code", "ssn", "passportNumber", "licenseNumber", "privateKey"]);
+
+function mergeFields(item, fields, changes) {
+  item.fields = item.fields ?? [];
+  for (const f of fields) {
+    const entry = { name: f.name, value: f.value, type: FIELD_TYPES[f.type ?? "text"] ?? 0, linkedId: null };
+    const i = item.fields.findIndex((x) => x.name === f.name);
+    if (i >= 0) item.fields[i] = entry; else item.fields.push(entry);
+    changes.push(`field:${f.name}`);
+  }
+}
+
+function applySection(item, patch, changes) {
+  if (patch.card) {
+    if (item.type !== 3) throw new VaultError("invalid_request", "Card fields apply only to card items.");
+    item.card = { ...(item.card ?? {}), ...patch.card };
+    changes.push(...Object.keys(patch.card).map((k) => `card.${k}`));
+  }
+  if (patch.identity) {
+    if (item.type !== 4) throw new VaultError("invalid_request", "Identity fields apply only to identity items.");
+    item.identity = { ...(item.identity ?? {}), ...patch.identity };
+    changes.push(...Object.keys(patch.identity).map((k) => `identity.${k}`));
+  }
+  if (patch.fields) mergeFields(item, patch.fields, changes);
+  if (patch.favorite !== undefined) { item.favorite = patch.favorite; changes.push("favorite"); }
+}
+
+/** Redacted view: values of secret-like fields become booleans, everything else is shown. */
+export function redactItem(item) {
+  const mask = (obj) => Object.fromEntries(Object.entries(obj ?? {}).map(([k, v]) => [k, SECRET_KEYS.has(k) ? { set: Boolean(v) } : v]));
+  return {
+    id: item.id, name: item.name, type: item.type, folderId: item.folderId ?? null, favorite: Boolean(item.favorite),
+    deleted: Boolean(item.deletedDate), revisionDate: item.revisionDate,
+    login: item.login ? { ...mask({ username: item.login.username, password: item.login.password, totp: item.login.totp }), uris: (item.login.uris ?? []).map((u) => u.uri) } : undefined,
+    card: item.card ? mask(item.card) : undefined,
+    identity: item.identity ? mask(item.identity) : undefined,
+    sshKey: item.sshKey ? { publicKey: item.sshKey.publicKey, privateKey: { set: Boolean(item.sshKey.privateKey) } } : undefined,
+    notesSet: Boolean(item.notes),
+    fields: (item.fields ?? []).map((f) => ({ name: f.name, type: f.type, value: f.type === 0 ? f.value : { set: Boolean(f.value) } })),
+  };
 }
 
 const encode = (value) => Buffer.from(JSON.stringify(value), "utf8").toString("base64");
@@ -44,6 +90,7 @@ function applyPatch(item, patch) {
       changes.push("uris");
     }
   }
+  applySection(item, patch, changes);
   return changes;
 }
 
@@ -79,6 +126,14 @@ export function createWriteService(runCommand, { loadPolicy = async () => ({}), 
     await runCommand(["sync"]).catch(() => {});
   }
 
+  async function generate(opts = {}) {
+    const len = Math.min(Math.max(opts.length ?? 20, 8), 128);
+    const args = ["generate", "--length", String(len)];
+    if (opts.special === false) args.push("--noSpecial"); else args.push("--special");
+    args.push("--uppercase", "--lowercase", "--number");
+    return (await runCommand(args)).trim();
+  }
+
   async function fetchItem(id) {
     const item = parseJson(await runCommand(["get", "item", id, "--raw"]), "Bitwarden CLI returned an invalid item.");
     if (item?.id !== id) throw new VaultError("invalid_cli_response", "Bitwarden CLI returned an unexpected item.");
@@ -99,12 +154,73 @@ export function createWriteService(runCommand, { loadPolicy = async () => ({}), 
   }
 
   return {
+    async searchItems({ query, folderId, type, trash } = {}) {
+      await requireUnlockedAndSync();
+      const args = ["list", "items", "--raw"];
+      if (query) args.push("--search", query);
+      if (folderId) args.push("--folderid", folderId);
+      if (trash) args.push("--trash");
+      const items = parseJson(await runCommand(args), "Bitwarden CLI returned an invalid item list.");
+      const names = { 1: "login", 2: "secureNote", 3: "card", 4: "identity", 5: "sshKey" };
+      return items.filter((i) => !type || names[i.type] === type).slice(0, 200).map((i) => ({
+        id: i.id, name: i.name, type: names[i.type] ?? "unknown", folderId: i.folderId ?? null,
+        username: i.login?.username ?? undefined, uris: i.login?.uris?.map((u) => u.uri), favorite: Boolean(i.favorite),
+      }));
+    },
+
+    async getItem(id) {
+      if (!ITEM_ID_PATTERN.test(id)) throw new VaultError("invalid_request", "Invalid item id.");
+      await requireUnlockedAndSync();
+      audit({ tool: "get_item", id, result: "redacted_view" });
+      return redactItem(await fetchItem(id));
+    },
+
+    async listFolders() {
+      await requireUnlockedAndSync();
+      return parseJson(await runCommand(["list", "folders", "--raw"]), "Invalid folder list.").map((f) => ({ id: f.id, name: f.name }));
+    },
+
+    async createFolder(name, { approve } = {}) {
+      const mode = await authorize("folder", undefined, "create_folder");
+      await requireUnlockedAndSync();
+      return guarded("create_folder", undefined, mode, approve, { itemName: name }, async () => {
+        const f = parseJson(await runCommand(["create", "folder"], { input: encode({ name }) }), "Invalid folder response.");
+        return { id: f.id, name: f.name };
+      });
+    },
+
+    async renameFolder(id, name, { approve } = {}) {
+      const mode = await authorize("folder", undefined, "rename_folder");
+      if (!ITEM_ID_PATTERN.test(id)) throw new VaultError("invalid_request", "Invalid folder id.");
+      await requireUnlockedAndSync();
+      return guarded("rename_folder", id, mode, approve, { itemName: name }, async () => {
+        await runCommand(["edit", "folder", id], { input: encode({ name }) });
+        return { id, name };
+      });
+    },
+
+    async deleteFolder(id, { approve } = {}) {
+      await authorize("folder", undefined, "delete_folder");
+      if (!ITEM_ID_PATTERN.test(id)) throw new VaultError("invalid_request", "Invalid folder id.");
+      await requireUnlockedAndSync();
+      return guarded("delete_folder", id, "always", approve, { itemName: "(folder)" }, async () => {
+        await runCommand(["delete", "folder", id]);
+        return { id, deleted: true };
+      });
+    },
+
+    async sync() {
+      await requireUnlockedAndSync();
+      return { synced: true };
+    },
+
     async createItem(args, { approve } = {}) {
       const mode = await authorize("create", undefined, "create_item");
       await requireUnlockedAndSync();
-      const isLogin = (args.type ?? "login") === "login";
+      const kind = args.type ?? "login";
+      const isLogin = kind === "login";
       const item = {
-        type: isLogin ? 1 : 2,
+        type: { login: 1, secureNote: 2, card: 3, identity: 4 }[kind],
         name: args.name,
         notes: args.notes ?? null,
         favorite: false,
@@ -123,7 +239,17 @@ export function createWriteService(runCommand, { loadPolicy = async () => ({}), 
         };
         for (const key of LOGIN_FIELDS) if (args[key] !== undefined) changes.push(key);
       } else {
-        item.secureNote = { type: 0 };
+        if (kind === "secureNote") item.secureNote = { type: 0 };
+        if (kind === "card") item.card = Object.fromEntries(CARD_KEYS.map((k) => [k, args.card?.[k] ?? null]));
+        if (kind === "identity") item.identity = Object.fromEntries(IDENTITY_KEYS.map((k) => [k, args.identity?.[k] ?? null]));
+      }
+      if (kind === "card" && args.card) changes.push(...Object.keys(args.card).map((k) => `card.${k}`));
+      if (kind === "identity" && args.identity) changes.push(...Object.keys(args.identity).map((k) => `identity.${k}`));
+      if (args.fields) mergeFields(item, args.fields, changes);
+      if (args.favorite !== undefined) item.favorite = args.favorite;
+      if (isLogin && args.generatePassword && args.password === undefined) {
+        item.login.password = await generate(args.generatePassword);
+        changes.push("password(generated)");
       }
       if (args.notes !== undefined) changes.push("notes");
       return guarded("create_item", undefined, mode, approve, { itemName: args.name, changes }, async () => {
@@ -139,6 +265,7 @@ export function createWriteService(runCommand, { loadPolicy = async () => ({}), 
       const mode = await authorize("edit", id, "edit_item");
       await requireUnlockedAndSync();
       const item = await fetchItem(id);
+      if (patch.generatePassword && patch.password === undefined) patch = { ...patch, password: await generate(patch.generatePassword) };
       const changes = applyPatch(item, patch);
       if (changes.length === 0) throw new VaultError("invalid_request", "No fields to change.");
       return guarded("edit_item", id, mode, approve, { itemName: item.name, changes }, async () => {

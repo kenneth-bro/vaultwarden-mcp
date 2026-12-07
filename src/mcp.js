@@ -173,6 +173,12 @@ export function createMcpServer({ vault, secretUser, writer }, { approverFactory
 
 const ID = z.string().describe("Vault item id (UUID) from list_item_metadata.");
 const URIS = z.array(z.string().max(2000)).max(20).optional();
+const FIELDS = z.array(z.object({ name: z.string().min(1).max(200), value: z.string().max(5000), type: z.enum(["text", "hidden", "boolean"]).default("text") })).max(30).optional()
+  .describe("Custom fields; a field with an existing name is replaced.");
+const CARD = z.object({ cardholderName: z.string().optional(), brand: z.string().optional(), number: z.string().optional(), expMonth: z.string().optional(), expYear: z.string().optional(), code: z.string().optional() }).optional();
+const IDENTITY = z.object(Object.fromEntries(["title", "firstName", "middleName", "lastName", "email", "phone", "company", "address1", "city", "state", "postalCode", "country"].map((k) => [k, z.string().optional()]))).optional();
+const GEN = z.object({ length: z.number().int().min(8).max(128).default(20), special: z.boolean().default(true) }).optional()
+  .describe("Generate a random password server-side; its value is never returned to you.");
 
 function registerWriteTools(server, writer, approverFactory) {
   const run = (fn) => async (args, extra) => {
@@ -183,11 +189,36 @@ function registerWriteTools(server, writer, approverFactory) {
     }
   };
 
+
+  const plain = (fn) => async (args) => {
+    try {
+      return json(await fn(args ?? {}));
+    } catch (error) {
+      return toolError(error);
+    }
+  };
+  server.registerTool("search_items", {
+    title: "Search vault items",
+    description: "Search items by text; returns id, name, type, folder, username and URLs. No passwords or other secrets.",
+    inputSchema: { query: z.string().max(200).optional(), folderId: z.string().optional(), type: z.enum(["login", "secureNote", "card", "identity", "sshKey"]).optional(), trash: z.boolean().optional() },
+  }, plain((a) => writer.searchItems(a)));
+  server.registerTool("get_item", {
+    title: "Show a vault item (secrets hidden)",
+    description: "Return one item with all non-secret data. Secret fields (password, TOTP, card number, CVV, private key, hidden custom fields) appear only as {set: true/false}. Use get_secret or use_secret for values.",
+    inputSchema: { id: ID },
+  }, plain(({ id }) => writer.getItem(id)));
+  server.registerTool("list_folders", { title: "List folders", description: "List folder ids and names.", inputSchema: {} }, plain(() => writer.listFolders()));
+  server.registerTool("sync_vault", { title: "Sync vault", description: "Pull the latest changes from the server.", inputSchema: {} }, plain(() => writer.sync()));
+  server.registerTool("create_folder", { title: "Create folder", description: "Create a folder. Needs policy write.folder.", inputSchema: { name: z.string().min(1).max(200) } }, run(({ name }, ctx) => writer.createFolder(name, ctx)));
+  server.registerTool("rename_folder", { title: "Rename folder", description: "Rename a folder. Needs policy write.folder.", inputSchema: { id: ID, name: z.string().min(1).max(200) } }, run(({ id, name }, ctx) => writer.renameFolder(id, name, ctx)));
+  server.registerTool("delete_folder", { title: "Delete folder", description: "Delete a folder (items stay, unfiled). Always needs approval; needs policy write.folder.", inputSchema: { id: ID } }, run(({ id }, ctx) => writer.deleteFolder(id, ctx)));
+
   server.registerTool("create_item", {
     title: "Create a vault item",
-    description: "Create a login or secure note. Allowed only if the server policy has write.create. Returns id and name, never the values.",
+    description: "Create a login, secure note, card or identity. Allowed only if the server policy has write.create. Returns id and name, never the values.",
     inputSchema: {
-      type: z.enum(["login", "secureNote"]).default("login"),
+      type: z.enum(["login", "secureNote", "card", "identity"]).default("login"),
+      card: CARD, identity: IDENTITY, fields: FIELDS, favorite: z.boolean().optional(), generatePassword: GEN,
       name: z.string().min(1).max(1000),
       username: z.string().max(1000).optional(),
       password: z.string().max(10000).optional(),
@@ -203,6 +234,7 @@ function registerWriteTools(server, writer, approverFactory) {
     description: "Change fields of an existing item; omitted fields stay as they are. Allowed only for items listed in policy write.edit. Returns the names of changed fields, never values.",
     inputSchema: {
       id: ID,
+      card: CARD, identity: IDENTITY, fields: FIELDS, favorite: z.boolean().optional(), generatePassword: GEN,
       name: z.string().min(1).max(1000).optional(),
       username: z.string().max(1000).optional(),
       password: z.string().max(10000).optional(),
