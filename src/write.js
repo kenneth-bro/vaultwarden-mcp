@@ -1,7 +1,31 @@
+import { execFile } from "node:child_process";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { promisify } from "node:util";
 import { approvalMode } from "./policy.js";
+
+const execFileP = promisify(execFile);
+
+/** Generate an SSH key pair with ssh-keygen in a private temp dir; returns the pieces, never writes elsewhere. */
+export async function generateSshKey({ type = "ed25519", comment = "", bits = 4096 } = {}) {
+  const dir = await mkdtemp(join(tmpdir(), "vw-ssh-"));
+  try {
+    const file = join(dir, "key");
+    const args = ["-q", "-t", type, "-N", "", "-C", comment, "-f", file];
+    if (type === "rsa") args.push("-b", String(bits));
+    await execFileP("ssh-keygen", args);
+    const privateKey = await readFile(file, "utf8");
+    const publicKey = (await readFile(`${file}.pub`, "utf8")).trim();
+    const { stdout } = await execFileP("ssh-keygen", ["-lf", `${file}.pub`, "-E", "sha256"]);
+    return { privateKey, publicKey, keyFingerprint: stdout.trim().split(/\s+/)[1] };
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+}
 import { ITEM_ID_PATTERN, requireApproval, VaultError } from "./vault.js";
 
-const OPS = new Set(["create", "edit", "delete", "restore", "folder"]);
+const OPS = new Set(["create", "edit", "delete", "restore", "folder", "send"]);
 const LOGIN_FIELDS = ["username", "password", "totp", "uris"];
 
 function parseJson(output, message) {
@@ -19,7 +43,7 @@ function parseJson(output, message) {
 export function getWriteRule(policy, op, id) {
   const rule = policy?.write?.[op];
   if (!OPS.has(op) || !rule || typeof rule !== "object" || Array.isArray(rule)) return undefined;
-  if (op === "create" || op === "folder") return rule;
+  if (op === "create" || op === "folder" || op === "send") return rule;
   const items = rule.items;
   if (items === "*" || (Array.isArray(items) && items.includes("*"))) return rule;
   return Array.isArray(items) && items.includes(id) ? rule : undefined;
@@ -154,6 +178,51 @@ export function createWriteService(runCommand, { loadPolicy = async () => ({}), 
   }
 
   return {
+    async passwordHistory(id, { reveal = false, approve } = {}) {
+      if (!ITEM_ID_PATTERN.test(id)) throw new VaultError("invalid_request", "Invalid item id.");
+      await requireUnlockedAndSync();
+      const item = await fetchItem(id);
+      const history = item.passwordHistory ?? [];
+      if (reveal && history.length) {
+        await requireApproval(approve, { kind: "write", tool: "reveal_password_history", id, itemName: item.name, changes: ["old passwords"] });
+        audit({ tool: "password_history", id, result: "revealed" });
+        return { id, name: item.name, history };
+      }
+      audit({ tool: "password_history", id, result: "dates_only" });
+      return { id, name: item.name, history: history.map((h) => ({ lastUsedDate: h.lastUsedDate, set: Boolean(h.password) })) };
+    },
+
+    async sendCreate(args, { approve } = {}) {
+      const mode = await authorize("send", undefined, "send_create");
+      await requireUnlockedAndSync();
+      const days = args.deletionDays ?? 7;
+      const send = {
+        type: 0, name: args.name, notes: null, text: { text: args.text, hidden: args.hidden ?? false },
+        file: null, key: null, maxAccessCount: args.maxAccessCount ?? null, deletionDate: new Date(Date.now() + days * 86400000).toISOString(),
+        expirationDate: null, disabled: false, hideEmail: false, ...(args.password ? { password: args.password } : {}),
+      };
+      const changes = ["name", "text", `deletionDays=${days}`];
+      return guarded("send_create", undefined, mode, approve, { itemName: args.name, changes }, async () => {
+        const r = parseJson(await runCommand(["send", "create"], { input: encode(send) }), "Invalid send response.");
+        return { id: r.id, name: r.name, accessUrl: r.accessUrl, deletionDate: r.deletionDate };
+      });
+    },
+
+    async sendList() {
+      await requireUnlockedAndSync();
+      return parseJson(await runCommand(["send", "list"]), "Invalid send list.").map((x) => ({ id: x.id, name: x.name, accessUrl: x.accessUrl, accessCount: x.accessCount, maxAccessCount: x.maxAccessCount, deletionDate: x.deletionDate }));
+    },
+
+    async sendDelete(id, { approve } = {}) {
+      await authorize("send", undefined, "send_delete");
+      if (!ITEM_ID_PATTERN.test(id)) throw new VaultError("invalid_request", "Invalid send id.");
+      await requireUnlockedAndSync();
+      return guarded("send_delete", id, "always", approve, { itemName: "(send)" }, async () => {
+        await runCommand(["send", "delete", id]);
+        return { id, deleted: true };
+      });
+    },
+
     async searchItems({ query, folderId, type, trash } = {}) {
       await requireUnlockedAndSync();
       const args = ["list", "items", "--raw"];
@@ -220,7 +289,7 @@ export function createWriteService(runCommand, { loadPolicy = async () => ({}), 
       const kind = args.type ?? "login";
       const isLogin = kind === "login";
       const item = {
-        type: { login: 1, secureNote: 2, card: 3, identity: 4 }[kind],
+        type: { login: 1, secureNote: 2, card: 3, identity: 4, sshKey: 5 }[kind],
         name: args.name,
         notes: args.notes ?? null,
         favorite: false,
@@ -243,6 +312,13 @@ export function createWriteService(runCommand, { loadPolicy = async () => ({}), 
         if (kind === "card") item.card = Object.fromEntries(CARD_KEYS.map((k) => [k, args.card?.[k] ?? null]));
         if (kind === "identity") item.identity = Object.fromEntries(IDENTITY_KEYS.map((k) => [k, args.identity?.[k] ?? null]));
       }
+      if (kind === "sshKey") {
+        const generated = args.generateSshKey ? await generateSshKey(args.generateSshKey) : undefined;
+        const k = generated ?? args.sshKey;
+        if (!k?.privateKey || !k?.publicKey) throw new VaultError("invalid_request", "sshKey needs privateKey and publicKey, or generateSshKey.");
+        item.sshKey = { privateKey: k.privateKey, publicKey: k.publicKey, keyFingerprint: k.keyFingerprint ?? "" };
+        changes.push(generated ? "sshKey(generated)" : "sshKey");
+      }
       if (kind === "card" && args.card) changes.push(...Object.keys(args.card).map((k) => `card.${k}`));
       if (kind === "identity" && args.identity) changes.push(...Object.keys(args.identity).map((k) => `identity.${k}`));
       if (args.fields) mergeFields(item, args.fields, changes);
@@ -257,7 +333,7 @@ export function createWriteService(runCommand, { loadPolicy = async () => ({}), 
           await runCommand(["create", "item"], { input: encode(item) }),
           "Bitwarden CLI returned an invalid create response.",
         );
-        return { id: created?.id, name: created?.name };
+        return { id: created?.id, name: created?.name, ...(kind === "sshKey" ? { publicKey: item.sshKey.publicKey, keyFingerprint: item.sshKey.keyFingerprint } : {}) };
       });
     },
 

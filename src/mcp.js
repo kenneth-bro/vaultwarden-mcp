@@ -213,11 +213,25 @@ function registerWriteTools(server, writer, approverFactory) {
   server.registerTool("rename_folder", { title: "Rename folder", description: "Rename a folder. Needs policy write.folder.", inputSchema: { id: ID, name: z.string().min(1).max(200) } }, run(({ id, name }, ctx) => writer.renameFolder(id, name, ctx)));
   server.registerTool("delete_folder", { title: "Delete folder", description: "Delete a folder (items stay, unfiled). Always needs approval; needs policy write.folder.", inputSchema: { id: ID } }, run(({ id }, ctx) => writer.deleteFolder(id, ctx)));
 
+  server.registerTool("get_password_history", {
+    title: "Password history of an item",
+    description: "Dates of earlier passwords. reveal=true returns the old passwords and always needs human approval.",
+    inputSchema: { id: ID, reveal: z.boolean().default(false) },
+  }, run(({ id, reveal }, ctx) => writer.passwordHistory(id, { reveal, ...ctx })));
+  server.registerTool("send_create", {
+    title: "Create a text Send",
+    description: "Create an expiring share link for a text. Needs policy write.send. Returns the access URL.",
+    inputSchema: { name: z.string().min(1).max(200), text: z.string().min(1).max(10000), deletionDays: z.number().int().min(1).max(31).default(7), maxAccessCount: z.number().int().min(1).max(1000).optional(), password: z.string().max(200).optional(), hidden: z.boolean().optional() },
+  }, run((a, ctx) => writer.sendCreate(a, ctx)));
+  server.registerTool("send_list", { title: "List Sends", description: "List Sends with their links and access counts.", inputSchema: {} }, plain(() => writer.sendList()));
+  server.registerTool("send_delete", { title: "Delete a Send", description: "Delete a Send. Always needs approval; needs policy write.send.", inputSchema: { id: ID } }, run(({ id }, ctx) => writer.sendDelete(id, ctx)));
   server.registerTool("create_item", {
     title: "Create a vault item",
-    description: "Create a login, secure note, card or identity. Allowed only if the server policy has write.create. Returns id and name, never the values.",
+    description: "Create a login, secure note, card, identity or SSH key. Allowed only if the server policy has write.create. Returns id and name, never the values.",
     inputSchema: {
-      type: z.enum(["login", "secureNote", "card", "identity"]).default("login"),
+      type: z.enum(["login", "secureNote", "card", "identity", "sshKey"]).default("login"),
+      sshKey: z.object({ privateKey: z.string(), publicKey: z.string(), keyFingerprint: z.string().optional() }).optional(),
+      generateSshKey: z.object({ type: z.enum(["ed25519", "rsa"]).default("ed25519"), comment: z.string().max(200).optional(), bits: z.number().int().min(2048).max(8192).optional() }).optional().describe("Generate a key pair locally; only the public key and fingerprint are returned."),
       card: CARD, identity: IDENTITY, fields: FIELDS, favorite: z.boolean().optional(), generatePassword: GEN,
       name: z.string().min(1).max(1000),
       username: z.string().max(1000).optional(),
