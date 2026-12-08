@@ -34,7 +34,7 @@ node src/cli.js direct-login
 - `bw` 后端通过本机 `bw`（Bitwarden CLI）访问 Vaultwarden，不直接碰数据库；主密码不进环境变量，用 `bw unlock --raw` 生成的会话文件（权限 600）解锁。
 - 写入数据经 stdin 传给 `bw`，不出现在命令行参数里。
 - 审计日志只记条目 ID、动作和字段名，不记值。
-- 所有写入默认每次人工审批（MCP elicitation）；没有审批通道时一律拒绝。
+- 审批跟随策略文件：未配置时默认每次人工审批（MCP elicitation），没有审批通道时一律拒绝；在策略里把 `approval` 设为 `never` 即可免审批，删除条目、删除文件夹、删除 Send、查看历史密码同样如此。
 
 ## 工具清单（21 个）
 
@@ -50,8 +50,8 @@ node src/cli.js direct-login
 | | `get_password_history` | 默认只返回日期；`reveal=true` 返回旧密码，必须审批 |
 | 条目写入 | `create_item` | 类型：登录、安全笔记、银行卡、身份、SSH 密钥；支持自定义字段、收藏、服务端生成密码、本机生成 SSH 密钥 |
 | | `edit_item` | 修改字段；`fields` 新增或覆盖自定义字段，`removeFields` 删除，`renameFields` 改名 |
-| | `delete_item`、`restore_item` | 软删除（进回收站）、恢复；删除强制审批 |
-| 文件夹 | `create_folder`、`rename_folder`、`delete_folder` | 删除强制审批 |
+| | `delete_item`、`restore_item` | 软删除（进回收站）、恢复 |
+| 文件夹 | `create_folder`、`rename_folder`、`delete_folder` | |
 | SSH | `ssh_add_key` | 私钥从保险库直接送入本机 ssh-agent（60 秒到 24 小时），不落盘、不返回 |
 | | `ssh_list_loaded` | agent 中已载入密钥的指纹 |
 | Send | `send_create`、`send_list`、`send_delete` | 文本 Send，可设过期天数、访问次数、密码 |
@@ -76,7 +76,7 @@ node src/cli.js direct-login
 ```
 
 - `edit`、`delete`、`restore` 的 `items` 可写条目 ID 数组，或 `"*"` 表示全部。
-- `approval` 取 `always` 或 `never`；`delete`、`delete_folder`、`send_delete` 无论如何都要审批。
+- `approval` 取 `always` 或 `never`，未配置时按 `always` 处理；删除类操作也遵循这一规则（提交 `7214bf3` 起不再强制审批）。
 - 读取明文仍沿用上游规则，见 `get_secret` 的 `items` 白名单。
 
 ## Codex 配置
