@@ -10,6 +10,9 @@ import { ConfigError, loadConfig, VERSION } from "./config.js";
 import { describeFatalError } from "./fatal-error.js";
 import { bwCommand } from "./bw-resolve.js";
 import { runCli } from "./vault.js";
+import { createDirectRunner } from "./direct/runner.js";
+import { bootstrapFromBw, loginWithPassword, saveState } from "./direct/setup.js";
+import { homedir } from "node:os";
 
 const FROM_SOURCE = isSourceCheckout();
 const DEFAULT_LAUNCH = FROM_SOURCE ? "node" : "npx";
@@ -22,6 +25,10 @@ Usage:
   vaultwarden-mcp [serve]                 Run the MCP server over stdio (default)
   vaultwarden-mcp serve --http            Run the Streamable HTTP server (VW_HTTP_HOST/VW_HTTP_PORT)
   vaultwarden-mcp init [--data-dir DIR]   Prepare a local data dir and print the login/unlock steps
+  vaultwarden-mcp direct-init [--appdata DIR] [--session-file FILE] [--out FILE]
+                                          Direct mode: build the state file from an unlocked bw data dir
+  vaultwarden-mcp direct-login [--out FILE]
+                                          Direct mode: log in with master password + API key (prompts, no bw needed)
   vaultwarden-mcp config <client> [options]
                                           Print a ready-to-paste config snippet
   vaultwarden-mcp --version | help
@@ -151,6 +158,79 @@ function commandConfig(argv) {
   process.stdout.write(`${result.text}\n`);
 }
 
+
+const DEFAULT_STATE = join(homedir(), ".config", "vaultwarden-mcp", "direct-state.json");
+
+async function verifyDirect(stateFile) {
+  const run = createDirectRunner({ stateFile });
+  await run(["sync"]);
+  const items = JSON.parse(await run(["list", "items", "--raw"]));
+  process.stdout.write(`✓ Direct mode works: ${items.length} items decrypted without the bw CLI.\n`);
+}
+
+async function commandDirectInit(argv) {
+  const { values } = parseArgs({ args: argv, options: { appdata: { type: "string" }, "session-file": { type: "string" }, out: { type: "string" }, server: { type: "string" } } });
+  const base = join(homedir(), ".config", "vaultwarden-mcp");
+  const out = values.out ?? DEFAULT_STATE;
+  const state = await bootstrapFromBw({
+    appDataDir: values.appdata ?? join(base, "ai"),
+    sessionFile: values["session-file"] ?? join(base, "ai-session"),
+    server: values.server,
+  });
+  await saveState(out, state);
+  process.stdout.write(`✓ State file written (mode 600): ${out}\n`);
+  await verifyDirect(out);
+  process.stdout.write("  Set VW_BACKEND=direct and VW_DIRECT_STATE to this file to use it.\n");
+}
+
+function promptHidden(question, { hidden = true } = {}) {
+  return new Promise((resolvePrompt) => {
+    process.stdout.write(question);
+    const { stdin } = process;
+    let value = "";
+    if (!stdin.isTTY) {
+      stdin.once("data", (chunk) => resolvePrompt(String(chunk).split("\n")[0].trim()));
+      return;
+    }
+    stdin.setRawMode(true);
+    stdin.resume();
+    stdin.setEncoding("utf8");
+    const onData = (char) => {
+      for (const ch of char) {
+        if (ch === "\r" || ch === "\n") {
+          stdin.setRawMode(false);
+          stdin.pause();
+          stdin.removeListener("data", onData);
+          process.stdout.write("\n");
+          resolvePrompt(value);
+          return;
+        }
+        if (ch === "\u0003") process.exit(130);
+        if (ch === "\u007f") value = value.slice(0, -1);
+        else {
+          value += ch;
+          if (!hidden) process.stdout.write(ch);
+        }
+      }
+    };
+    stdin.on("data", onData);
+  });
+}
+
+async function commandDirectLogin(argv) {
+  const { values } = parseArgs({ args: argv, options: { out: { type: "string" } } });
+  const out = values.out ?? DEFAULT_STATE;
+  const server = await promptHidden("Server URL (e.g. https://vault.example.com): ", { hidden: false });
+  const email = await promptHidden("Account email: ", { hidden: false });
+  const password = await promptHidden("Master password (hidden): ");
+  const clientId = await promptHidden("API key client_id (user.…): ", { hidden: false });
+  const clientSecret = await promptHidden("API key client_secret (hidden): ");
+  const state = await loginWithPassword({ server, email, password, clientId, clientSecret });
+  await saveState(out, state);
+  process.stdout.write(`✓ State file written (mode 600): ${out}\n`);
+  await verifyDirect(out);
+}
+
 async function commandServe(argv) {
   const { values } = parseArgs({ args: argv, options: { http: { type: "boolean", default: false } } });
   const config = loadConfig();
@@ -176,6 +256,10 @@ export async function main(argv = process.argv.slice(2)) {
       return commandInit(rest);
     case "config":
       return commandConfig(rest);
+    case "direct-init":
+      return commandDirectInit(rest);
+    case "direct-login":
+      return commandDirectLogin(rest);
     case "--version":
     case "-v":
     case "version":

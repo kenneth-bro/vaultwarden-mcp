@@ -42,7 +42,12 @@ export function loadConfig(env = process.env) {
   if (!Number.isInteger(syncInterval) || syncInterval < 0) {
     throw new ConfigError("VW_SYNC_INTERVAL must be a number of seconds (0 disables bw sync).");
   }
+  const backend = env.VW_BACKEND || "bw";
+  if (!["bw", "direct"].includes(backend)) throw new ConfigError("VW_BACKEND must be 'bw' or 'direct'.");
   return {
+    backend,
+    directState: env.VW_DIRECT_STATE || undefined,
+    syncBeforeSecret: env.VW_SYNC_BEFORE_SECRET !== "false",
     bwCli: env.BW_CLI_PATH || "bw",
     policyPath: env.VW_POLICY || env.VW_ALLOWLIST || "/policy/allowlist.json",
     sessionFile: defaultSessionFile(env),

@@ -145,3 +145,20 @@ test("get_secret returns only an allowlisted custom field", async () => {
   assert.deepEqual(await service.getSecret(secretId, "field:token"), { id: secretId, field: "field:token", value: "t-1" });
   await assert.rejects(service.getSecret(secretId, "field:other"), { code: "not_allowed" });
 });
+
+test("syncBeforeSecret forces a fresh sync before every secret read, regardless of the interval", async () => {
+  const calls = [];
+  const service = createVaultService(async (args) => {
+    calls.push(args[0]);
+    if (args[0] === "status") return '{"status":"unlocked"}';
+    if (args[0] === "get") return JSON.stringify({ id: "11111111-2222-3333-4444-555555555555", login: { password: "pw" } });
+    return "";
+  }, {
+    loadAllowlist: async () => ({ items: { "11111111-2222-3333-4444-555555555555": ["password"] } }),
+    syncBeforeSecret: true,
+    syncIntervalMs: 3_600_000,
+  });
+  await service.getSecret("11111111-2222-3333-4444-555555555555", "password", {});
+  await service.getSecret("11111111-2222-3333-4444-555555555555", "password", {});
+  assert.equal(calls.filter((c) => c === "sync").length, 2);
+});

@@ -3,6 +3,7 @@ import { createAuditSink } from "./audit.js";
 import { createPolicyLoader } from "./policy.js";
 import { createUseCounter } from "./use-counter.js";
 import { createSecretUser } from "./use-secret.js";
+import { createDirectRunner } from "./direct/runner.js";
 import { createCliRunner, createVaultService } from "./vault.js";
 import { createWriteService } from "./write.js";
 
@@ -19,12 +20,17 @@ export function createRuntime(config, {
   fetchImpl,
 } = {}) {
   const audit = createAuditSink({ file: config.auditLog, context: auditContext });
-  const runCommand = createCliRunner({ executable: config.bwCli, sessionFile, appDataDir });
+  const direct = config.backend === "direct";
+  const runCommand = direct
+    ? createDirectRunner({ stateFile: config.directState })
+    : createCliRunner({ executable: config.bwCli, sessionFile, appDataDir });
   const loadPolicy = createPolicyLoader(policyPath);
   const vault = createVaultService(runCommand, {
     loadAllowlist: loadPolicy,
     audit,
     defaultApproval: config.approval,
+    // Direct mode reads each item live from the server, so a forced sync before secrets is redundant there.
+    syncBeforeSecret: config.syncBeforeSecret && !direct,
     ...(config.syncIntervalMs !== undefined ? { syncIntervalMs: config.syncIntervalMs } : {}),
   });
   const secretUser = createSecretUser({

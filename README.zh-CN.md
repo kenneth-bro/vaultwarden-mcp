@@ -2,10 +2,36 @@
 
 基于 [metodex-tech/vaultwarden-mcp](https://github.com/metodex-tech/vaultwarden-mcp) 0.3.2 改造，在原有"默认拒绝、按字段放行、不暴露明文"的基础上，增加了条目的创建、修改、删除，以及文件夹、SSH、Send 等常用功能。上游说明见 [README.md](README.md)。
 
+## 两种后端
+
+| | `bw`（默认） | `direct`（直连） |
+|---|---|---|
+| 依赖 | 本机装 `bw` 命令行 | 只要 Node 24 以上，不装 `bw` |
+| 数据来源 | `bw` 的本地加密缓存，靠同步更新 | 直接请求服务端，读到的就是最新数据 |
+| 解锁材料 | `bw unlock` 生成的会话文件 | 状态文件 `direct-state.json`（权限 600，含 API 密钥和用户密钥） |
+| 开关 | 默认 | 环境变量 `VW_BACKEND=direct`，并设置 `VW_DIRECT_STATE` |
+
+直连后端自己实现了登录、同步、AES-256-CBC + HMAC 的加解密、条目与 Send 的编码，只用 Node 自带的 `crypto`，没有额外依赖。已用 `bw` 对 1017 条真实数据逐条比对解密结果，并双向验证过写入互通（直连创建的条目 `bw` 能读，反之亦然）。
+
+### 生成直连状态文件
+
+```bash
+# 方式一：已有解锁的 bw 数据目录时，一次性提取（之后可以卸载 bw）
+node src/cli.js direct-init
+# 方式二：不装 bw，交互输入服务器、邮箱、主密码、API 密钥
+node src/cli.js direct-login
+```
+
+两种方式都会写出权限 600 的 `~/.config/vaultwarden-mcp/direct-state.json`，并立即解密全部条目做自检。访问令牌缓存在 `direct-state.json.token`，避免触发服务端登录限流（默认约每分钟 10 次）。
+
+### 取值时的同步
+
+- 直连模式下每次请求都是实时的，别处改动立即可见。
+- `bw` 模式下 `get_secret`、`use_secret` 在读取前强制 `bw sync`（可用 `VW_SYNC_BEFORE_SECRET=false` 关闭）。
+
 ## 工作方式
 
-- 通过本机 `bw`（Bitwarden CLI）访问 Vaultwarden，不直接碰数据库。
-- 主密码不进环境变量；用 `bw unlock --raw` 生成的会话文件（权限 600）解锁。
+- `bw` 后端通过本机 `bw`（Bitwarden CLI）访问 Vaultwarden，不直接碰数据库；主密码不进环境变量，用 `bw unlock --raw` 生成的会话文件（权限 600）解锁。
 - 写入数据经 stdin 传给 `bw`，不出现在命令行参数里。
 - 审计日志只记条目 ID、动作和字段名，不记值。
 - 所有写入默认每次人工审批（MCP elicitation）；没有审批通道时一律拒绝。
@@ -55,6 +81,17 @@
 
 ## Codex 配置
 
+直连模式的配置（推荐）：
+
+```toml
+[mcp_servers.vaultwarden.env]
+VW_BACKEND = "direct"
+VW_DIRECT_STATE = "/Users/你/.config/vaultwarden-mcp/direct-state.json"
+VW_POLICY = "/Users/你/.config/vaultwarden-mcp/policy.json"
+```
+
+`bw` 模式的配置：
+
 ```toml
 [mcp_servers.vaultwarden]
 command = "node"
@@ -86,6 +123,8 @@ MCP 专用数据目录不要在日常 `bw` 命令里使用，否则 `bw lock`、
 
 - 不支持附件、组织与集合、永久删除；Send 只支持文本。
 - 自定义字段不支持调整顺序和关联字段。
+- 直连模式只支持 EncString 类型 2（AES-256-CBC + HMAC），未支持组织与集合；服务端 KDF 为 Argon2id 时也已支持，但没有实测。
+- 状态文件含用户密钥，等同于一把长期有效的解锁钥匙，务必保持 600 权限、不要同步到云盘。
 - 不支持带口令的 SSH 私钥；不能从 ssh-agent 单独移除密钥，只能等过期。
 - `ssh_add_key` 需要 MCP 进程能拿到 `SSH_AUTH_SOCK`。
 - 审批依赖客户端支持 MCP elicitation。

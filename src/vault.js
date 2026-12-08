@@ -230,6 +230,7 @@ function normalizeState(status) {
  * @param options.loadAllowlist  async () => policy object (re-read per call)
  * @param options.audit  (entry) => void; never receives secret values
  * @param options.defaultApproval  "never" | "always" when the policy has no approval.get_secret
+ * @param options.syncBeforeSecret  force a `bw sync` before every secret read, so edits made elsewhere are never missed
  * @param options.syncIntervalMs  run `bw sync` before listing when the last sync is older than this; 0 disables
  */
 export function createVaultService(runCommand = runCli, {
@@ -237,6 +238,7 @@ export function createVaultService(runCommand = runCli, {
   audit = () => {},
   defaultApproval = "never",
   syncIntervalMs = DEFAULT_SYNC_INTERVAL_MS,
+  syncBeforeSecret = false,
   now = Date.now,
 } = {}) {
   let lastSyncAt;
@@ -247,6 +249,16 @@ export function createVaultService(runCommand = runCli, {
     if (!(syncIntervalMs > 0)) return Promise.resolve(false);
     if (syncInFlight) return syncInFlight;
     if (lastSyncAt !== undefined && now() - lastSyncAt < maxAgeMs) return Promise.resolve(false);
+    lastSyncAt = now();
+    syncInFlight = runCommand(["sync"])
+      .then(() => true, () => false)
+      .finally(() => { syncInFlight = undefined; });
+    return syncInFlight;
+  }
+
+  // Unlike syncIfOlderThan this ignores the interval; concurrent callers still share one run.
+  function syncNow() {
+    if (syncInFlight) return syncInFlight;
     lastSyncAt = now();
     syncInFlight = runCommand(["sync"])
       .then(() => true, () => false)
@@ -277,6 +289,9 @@ export function createVaultService(runCommand = runCli, {
       throw new VaultError("invalid_request", "Invalid item id or field.");
     }
     await requireUnlocked("reading secrets");
+    if (syncBeforeSecret) {
+      await syncNow();
+    }
     let output;
     try {
       output = await runCommand(["get", "item", id, "--raw"]);
